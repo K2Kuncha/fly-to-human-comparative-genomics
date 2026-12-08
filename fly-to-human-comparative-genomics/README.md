@@ -12,5 +12,3 @@
 ## Run it
 Needs internet access to Ensembl. Knit `analysis.Rmd` in RStudio.
 
-## Background
-Graduate bioinformatics final project (2025), revised with AI assistance (Claude).
