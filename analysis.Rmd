@@ -1,0 +1,472 @@
+---
+title: "Final Project"
+author: "Kuncha Shashidhar"
+date: "2025-05-11"
+output: github_document
+---
+
+```{r, message=FALSE, warning=FALSE}
+# Load required libraries
+library(curl)
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(rbioinfcookbook)
+library(tibble)
+library(stringr)
+library(S4Vectors)
+library(DESeq2)
+library(Biobase)
+library(biomaRt)
+library(AnnotationDbi)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(BiocGenerics)
+library(XVector)
+library(Biostrings)
+library(msa)
+library(ape)
+library(phangorn)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+
+```
+
+# **Task I: RNA-Seq Analysis**
+
+  In this task, I analyzed RNA-Seq count data from *Drosophila melanogaster* provided by the rbioinfcookbook package. I used DESeq2 to identify differentially expressed genes between L1Larvae and L2Larvae developmental stages.
+
+```{r, message=FALSE, warning=FALSE}
+# Load data
+data("count_dataframe", package = "rbioinfcookbook")
+data("pheno_data", package = "rbioinfcookbook")
+
+# Prepare count and metadata
+count_dataframe <- column_to_rownames(count_dataframe, var = "gene")
+sample_metadata <- as.data.frame(pheno_data)
+rownames(sample_metadata) <- sample_metadata$sample.id
+sample_metadata$stage <- factor(sample_metadata$stage)
+
+# DESeq2 analysis
+dds <- DESeqDataSetFromMatrix(countData = count_dataframe[, rownames(sample_metadata)],
+                              colData = sample_metadata,
+                              design = ~ stage)
+dds <- DESeq(dds)
+res <- results(dds, contrast = c("stage", "L1Larvae", "L2Larvae"))
+res_df <- as.data.frame(res)
+```
+
+Two distinct criteria were used to define differentially expressed (DE) genes:
+	•	DE Set 1: Genes with |log₂(FoldChange)| > 2.
+
+```{r, message=FALSE, warning=FALSE}
+# DE Set 1: |log2FC| > 2
+de_genes_deseq2_set1 <- res_df %>%
+  filter(abs(log2FoldChange) > 2) %>%
+  rownames_to_column("GeneID")
+cat("DE Set 1:", nrow(de_genes_deseq2_set1), "genes\n")
+```
+
+	•	DE Set 2: Genes with FDR (adjusted p-value) < 0.01.
+	
+```{r, message=FALSE, warning=FALSE}
+# DE Set 2: FDR < 0.01
+de_genes_deseq2_set2 <- res_df %>%
+  filter(padj < 0.01) %>%
+  rownames_to_column("GeneID")
+cat("DE Set 2:", nrow(de_genes_deseq2_set2), "genes\n")
+```
+This yielded two DE gene lists for downstream comparative genomics and functional analysis.
+
+# **Task II: Genetic Variant Analysis**
+
+  In this task, I mapped the DE genes from Set 1 to their human orthologs using BioMart by querying Drosophila (dmelanogaster_gene_ensembl) and Human (hsapiens_gene_ensembl) datasets. I first converted FlyBase IDs to Ensembl gene IDs, then retrieved human orthologs.
+  
+```{r, message=FALSE, warning=FALSE}
+ensembl_host <- "https://may2021.archive.ensembl.org"
+fly_mart <- useEnsembl("ensembl", dataset = "dmelanogaster_gene_ensembl", host = ensembl_host)
+human_mart <- useEnsembl("ensembl", dataset = "hsapiens_gene_ensembl", host = ensembl_host)
+
+fly_ids <- de_genes_deseq2_set1$GeneID
+
+# Fly → Human orthologs
+orthologs <- getLDS(
+  attributes = c("flybase_gene_id", "ensembl_gene_id"),
+  filters = "flybase_gene_id",
+  values = fly_ids,
+  mart = fly_mart,
+  attributesL = c("ensembl_gene_id", "hgnc_symbol","uniprot_gn_id"),
+  martL = human_mart
+)
+colnames(orthologs) <- c("Flybase_ID", "Fly_Ensembl_ID", "Human_Ensembl_ID", "HGNC_Symbol","UNIPROT_ID")
+```
+
+Next, I filtered the orthologs to retain only those located on chromosome 5 of the human genome. For each of these genes, I queried human SNPs using the snp BioMart dataset and counted the number of SNPs per gene. Finally, I identified the gene with the highest SNP count. Longer genes naturally carry more SNPs, so a raw count is not a measure of importance.
+
+```{r, message=FALSE, warning=FALSE}
+human_mart <- useEnsembl("ensembl", dataset = "hsapiens_gene_ensembl", mirror = "useast")
+
+human_genes_chr5 <- getBM(
+  attributes = c("ensembl_gene_id", "hgnc_symbol", "chromosome_name", "start_position"),
+  filters = c("ensembl_gene_id", "chromosome_name"),
+  values = list(unique(orthologs$Human_Ensembl_ID), "5"),
+  mart = human_mart
+)
+
+# SNP Count
+snp_mart <- useEnsembl(biomart = "snp", dataset = "hsapiens_snp", mirror = "useast") 
+
+chr5_gene_ids <- human_genes_chr5$ensembl_gene_id
+snp_counts <- lapply(chr5_gene_ids, function(gene_id) {
+  snps <- tryCatch({
+    getBM(attributes = "refsnp_id",
+          filters = "ensembl_gene",
+          values = gene_id,
+          mart = snp_mart)
+  }, error = function(e) data.frame())
+  data.frame(gene_id = gene_id, SNP_count = nrow(snps))
+})
+
+snp_summary <- bind_rows(snp_counts)
+top_snp_gene <- snp_summary[which.max(snp_summary$SNP_count), ]
+print("The gene with highest number of SNPs is:")
+print(top_snp_gene)
+
+```
+
+# **Task III: PFAM Domain Analysis**
+
+  This task focused on analyzing the functional protein domains present in the human orthologs retrieved from Task II. I used BioMart to retrieve PFAM IDs and InterPro descriptions for each protein-coding gene.
+
+```{r, message=FALSE, warning=FALSE}
+pfam_data <- getBM(
+  attributes = c("pfam", "interpro_description"),
+  filters = "ensembl_gene_id",
+  values = unique(orthologs$Human_Ensembl_ID),
+  mart = human_mart
+)
+
+pfam_data_df = as.data.frame(pfam_data)
+
+```
+  
+  The most frequently occurring PFAM domain was identified to gain insight into common protein functions among the DE gene orthologs. This step helps link differential expression with conserved protein functionality
+  
+```{r, message=FALSE, warning=FALSE}
+pfam_summary <- pfam_data %>%
+  dplyr::count(interpro_description, sort = TRUE)
+
+head(pfam_summary)
+print(paste("Most common protein-domain is:", pfam_summary$interpro_description[1], "(n =",pfam_summary$n[1],")"))
+
+```
+
+  The most common protein domain among the human orthologs of differentially expressed genes (between L1 and L2 stages of *Drosophila* larvae) is the Immunoglobulin-like fold. This domain is known to mediate cell adhesion, immune responses, and protein-protein interactions. Its frequency (not tested for enrichment) suggests that the orthologs of fly genes undergoing developmental regulation are involved in intercellular communication and signaling pathways in humans—potentially pointing to conserved roles in tissue organization or immune system development.
+  
+# **Task IV: Phylogenetic Analysis**
+
+This multi-part task aimed to assess the evolutionary conservation of RNA-binding genes:
+
+**GO term search:** I retrieved RNA-binding genes by filtering for the GO term GO:0003723. From these, I extracted UniProt IDs for further orthology checks.
+```{r, message=FALSE, warning=FALSE}
+# Retrieve RNA-binding orthologs
+go_data <- getBM(
+  attributes = c("ensembl_gene_id", "go_id", "name_1006"),
+  filters = "go",
+  values = "GO:0003723",  # "RNA binding",
+  mart = human_mart
+)
+rna_binding_genes <- go_data %>%
+  filter(name_1006 == "RNA binding") %>%
+  select(ensembl_gene_id,name_1006) %>%
+  distinct()
+
+rna_binding_uniprot <- merge(rna_binding_genes, orthologs, 
+                             by.x = "ensembl_gene_id", 
+                             by.y = "Human_Ensembl_ID")
+
+print("RNA binding genes among human orthologs:")
+rna_binding_uniprot[, c("ensembl_gene_id", "UNIPROT_ID")]
+```
+
+**Ortholog mapping:** I checked each gene’s ortholog presence in six species: Human, Mouse, Zebrafish, Fruit Fly, C. elegans, and Yeast. If none of the RNA-binding genes had orthologs across all species, I performed a genome-wide screen to identify conserved genes and selected one for downstream analysis.
+```{r, message=FALSE, warning=FALSE}
+species_list <- list(
+  Human = "hsapiens_gene_ensembl",
+  Mouse = "mmusculus_gene_ensembl",
+  Zebrafish = "drerio_gene_ensembl",
+  FruitFly = "dmelanogaster_gene_ensembl",
+  Celegans = "celegans_gene_ensembl",
+  Yeast = "scerevisiae_gene_ensembl"
+)
+
+# Match on UniProt accessions, the same ID type as column 1 of the ortholog table
+human_genes <- setdiff(unique(rna_binding_uniprot$UNIPROT_ID), c("", NA))
+# ensembl_Host <- "https://may2021.archive.ensembl.org"
+get_orthologs <- function(target_dataset, human_dataset = "hsapiens_gene_ensembl") {
+  human_Mart <- useMart("ensembl", dataset = human_dataset, host = ensembl_host)
+  target_Mart <- useMart("ensembl", dataset = target_dataset, host = ensembl_host)
+  
+  ortholog_data <- getLDS(
+    attributes = c("uniprot_gn_id", "description"), mart = human_Mart,
+    attributesL = c("ensembl_gene_id","description"), martL = target_Mart
+  )
+  
+  return(ortholog_data)
+}
+
+all_orthologs <- list()
+
+for (species in names(species_list)) {
+  dataset <- species_list[[species]]
+  message("Retrieving orthologs for ", species, "...")
+  orthologs <- get_orthologs(dataset)
+  filtered <- orthologs[orthologs[,1] %in% human_genes, ]
+  filtered <- filtered[!duplicated(filtered[,1]), ]
+  if (nrow(filtered) > 0) {
+    colnames(filtered) <- c("Human_UniProt", "Human_Description", paste0(species, "_ensembl"), paste0(species, "_Description"))
+    all_orthologs[[species]] <- filtered
+  }
+}
+
+Human_UniIDs_of_orthologs = list(all_orthologs$Mouse$Human_UniProt,
+                                all_orthologs$Zebrafish$Human_UniProt,
+                                all_orthologs$FruitFly$Human_UniProt,
+                                all_orthologs$Celegans$Human_UniProt,
+                                all_orthologs$Yeast$Human_UniProt)
+
+# Take the intersection across all species
+conserved_uniprots <- Reduce(intersect, Human_UniIDs_of_orthologs)
+cat("Number of conserved genes across all species:", length(conserved_uniprots), "\n")
+```
+
+I first checked the RNA-binding human orthologs of the differentially expressed genes. I then ran a genome-wide ortholog search and selected one conserved protein for multiple sequence alignment and phylogenetic analysis.
+
+```{r, message=FALSE, warning=FALSE}
+# Genome-wide ortholog search 
+all_orthologs_genome_wide <- list()
+
+for (species in names(species_list)) {
+  dataset <- species_list[[species]]
+  message("Retrieving genome-wide orthologs for ", species, "...")
+  
+  # Retrieve all orthologs (without filtering for human_genes)
+  orthologs <- get_orthologs(dataset)
+  
+  # Remove duplicates based on human UniProt ID
+  orthologs <- orthologs[!duplicated(orthologs[,1]), ]
+  
+  # Rename columns
+  if (nrow(orthologs) > 0) {
+    colnames(orthologs) <- c("Human_UniProt", "Human_Description",
+                             paste0(species, "_Ensembl"), paste0(species, "_Description"))
+    all_orthologs_genome_wide[[species]] <- orthologs
+  }
+}
+
+# Extract list of human UniProt IDs per species
+Human_UniIDs_all <- lapply(all_orthologs_genome_wide, function(df) df$Human_UniProt)
+
+# Intersect across all species to find conserved genes
+conserved_genes_genome_wide <- Reduce(intersect, Human_UniIDs_all)
+
+# Show results
+cat("Number of conserved human UniProt IDs across all species (genome-wide):", 
+    length(setdiff(conserved_genes_genome_wide, "")), "\n")
+head(conserved_genes_genome_wide)
+
+# select one conserved protein (by position in the list) for the next step
+uniprot_id <- conserved_genes_genome_wide[9003]
+
+```
+
+**Sequence retrieval:** For the selected gene, I retrieved peptide sequences from all six species using BioMart. In cases where multiple transcripts existed, I selected the longest available sequence for each species and stored them in a fasta file format.
+```{r, message=FALSE, warning=FALSE}
+# Get human Ensembl gene ID
+human_mart <- useMart("ensembl", dataset = species_list$Human, host = ensembl_host)
+human_gene_info <- getBM(
+  attributes = c("ensembl_gene_id", "uniprotswissprot"),
+  filters = "uniprotswissprot",
+  values = uniprot_id,
+  mart = human_mart
+)
+human_ensembl_id <- human_gene_info$ensembl_gene_id[1]
+
+# Initialize sequence list
+all_sequences <- list()
+
+# Fetch sequences across all species using the longest peptide available
+for (sp in names(species_list)) {
+  message("Processing: ", sp)
+  sp_mart <- useMart("ensembl", dataset = species_list[[sp]], host = ensembl_host)
+  
+  if (sp == "Human") {
+    seq <- getSequence(id = human_ensembl_id, type = "ensembl_gene_id", seqType = "peptide", mart = sp_mart)
+  } else {
+    orth <- getLDS(attributes = "ensembl_gene_id",
+                   filters = "ensembl_gene_id",
+                   values = human_ensembl_id,
+                   mart = human_mart,
+                   attributesL = "ensembl_gene_id",
+                   martL = sp_mart)
+    if (nrow(orth) > 0) {
+      ortholog_id <- orth[1, 2]
+      seq <- getSequence(id = ortholog_id, type = "ensembl_gene_id", seqType = "peptide", mart = sp_mart)
+    } else {
+      seq <- data.frame(peptide = NA)
+    }
+  }
+  
+  # Choose the longest valid sequence
+  if (!is.null(seq) && nrow(seq) > 0) {
+    peptides <- na.omit(seq$peptide)
+    peptides <- peptides[!grepl("unavailable", peptides, ignore.case = TRUE)]
+    if (length(peptides) > 0) {
+      longest <- peptides[which.max(nchar(peptides))]
+      all_sequences[[sp]] <- longest
+    } else {
+      all_sequences[[sp]] <- NA
+    }
+  } 
+}
+
+# Then write to FASTA
+
+fasta <- Biostrings::AAStringSet(x=as.character(all_sequences), use.names=TRUE)
+
+# Save FASTA for alignment and tree generation
+writeXStringSet(fasta, filepath = "orthologs.fasta")
+
+```
+
+**Multiple sequence alignment (MSA):** I performed MSA using ClustalW (via the msa package) and visualized the alignment.
+```{r, message=FALSE, warning=FALSE, fig.width=30}
+# Read the FASTA file
+fasta_seqs <- Biostrings::readAAStringSet("orthologs.fasta",format="fasta",use.names=TRUE)
+names(fasta_seqs) <- c("Human", "Mouse", "Zebrafish", "FruitFly", "Celegans", "Yeast")
+print(fasta_seqs)
+
+# Run ClustalW alignment
+alignment <- msa::msa(fasta_seqs, method = "ClustalW", type = "protein")
+
+# view the alignment in a readable format
+print(alignment, show="complete")
+```
+
+**Phylogenetic tree construction:** I constructed two phylogenetic trees using the UPGMA and Neighbor Joining methods to compare evolutionary relationships.
+```{r, message=FALSE, warning=FALSE}
+# Convert alignment to phylogenetic format
+alignment_phydat <- as.phyDat(alignment, type = "AA")
+# Calculate distance matrix
+dist_matrix <- dist.ml(alignment_phydat)
+
+# UPGMA Tree
+tree_upgma <- upgma(dist_matrix)
+plot(tree_upgma, main = paste("UPGMA Phylogenetic Tree for Protein:",uniprot_id), show.tip.label = TRUE)
+
+# Neighbor Joining Tree
+tree_nj <- nj(dist_matrix)
+plot(tree_nj, main = paste("Neighbor Joining Tree for Protein:",uniprot_id), show.tip.label = TRUE)
+```
+
+The resulting phylogenetic trees illustrate how these orthologous proteins have diverged over evolutionary time. As expected:
+	•	Vertebrates (human, mouse, zebrafish) cluster together, reflecting their closer      evolutionary relationships.
+	•	Invertebrates (Drosophila, C. elegans) form a separate clade, showing their more distant ancestry.
+	•	Yeast branches out earlier in the tree, consistent with its status as a unicellular eukaryote and a more ancient divergence point.
+
+# **Task V: GO Enrichment Analysis**
+
+This task explored the biological significance of differentially expressed genes via GO term enrichment:
+
+I mapped DE genes from Set 2 to their human orthologs using the same orthology mapping strategy as in Task II.
+```{r, message=FALSE, warning=FALSE}
+# Get FlyBase IDs from DE Set 2
+fly_ids_set2 <- de_genes_deseq2_set2$GeneID
+Ensembl_host <- "https://may2021.archive.ensembl.org"
+hUman_mart <- useMart("ensembl", dataset = species_list$Human, host = Ensembl_host)
+fLy_mart <- useMart("ensembl", dataset = "dmelanogaster_gene_ensembl", host = Ensembl_host)
+
+
+# Map to human orthologs
+orthologs_set2 <- getLDS(
+  attributes = c("flybase_gene_id", "ensembl_gene_id"),
+  filters = "flybase_gene_id",
+  values = fly_ids_set2,
+  mart = fLy_mart,
+  attributesL = c("ensembl_gene_id", "hgnc_symbol", "uniprot_gn_id"),
+  martL = hUman_mart
+)
+
+# Clean
+colnames(orthologs_set2) <- c("Flybase_ID", "Fly_Ensembl", "Human_Ensembl", "HGNC_Symbol", "UniProt_ID")
+
+```
+
+From these, I filtered for genes located on Chromosome 22 of the human genome.
+
+```{r, message=FALSE, warning=FALSE}
+# Filter for chromosome 22 genes
+chr22_genes <- getBM(
+  attributes = c("ensembl_gene_id", "chromosome_name", "hgnc_symbol", "uniprot_gn_id"),
+  filters = c("ensembl_gene_id", "chromosome_name"),
+  values = list(orthologs_set2$Human_Ensembl, "22"),
+  mart = human_mart
+)
+
+# Extract Ensembl IDs for enrichment
+target_genes_chr22 <- unique(chr22_genes$ensembl_gene_id)
+
+all_chr22_genes <- getBM(
+  attributes = c("ensembl_gene_id", "uniprot_gn_id"),
+  filters = "chromosome_name",
+  values = "22",
+  mart = human_mart
+)
+
+all_genes_vec <- all_chr22_genes$ensembl_gene_id
+```
+
+I retrieved GO annotations for all genes on Chromosome 22 and used this as the background universe for enrichment.
+
+```{r, message=FALSE, warning=FALSE}
+# Retrieve GO annotations for all genes on chromosome 22
+go_ids_chr22 <- getBM(
+  attributes = c("ensembl_gene_id", "go_id", "name_1006"),
+  filters = "ensembl_gene_id",
+  values = all_genes_vec,
+  mart = human_mart
+)
+
+# Remove rows with missing GO terms
+go_ids_chr22 <- go_ids_chr22[go_ids_chr22$go_id != "", ]
+```
+
+Using the ClusterProfiler package, I performed GO enrichment using the enricher() function.
+
+```{r, message=FALSE, warning=FALSE}
+# Prepare enricher inputs
+term2gene <- data.frame(term = go_ids_chr22$go_id, gene = go_ids_chr22$ensembl_gene_id)
+term2name <- data.frame(term = go_ids_chr22$go_id, name = go_ids_chr22$name_1006)
+
+ego_chr22 <- enricher(
+  gene = target_genes_chr22,
+  universe = all_genes_vec,
+  TERM2GENE = term2gene,
+  TERM2NAME = term2name,
+  pvalueCutoff = 0.05
+)
+
+```
+
+Finally, I listed the most enriched GO terms and visualized the results using a barplot. This helps uncover biological processes or cellular functions enriched among differentially expressed genes specific to human chromosome 22.
+
+```{r, message=FALSE, warning=FALSE}
+# Get the number of enriched terms
+n_terms <- nrow(as.data.frame(ego_chr22))
+
+# Plot all terms
+barplot(ego_chr22, showCategory = n_terms, title = "GO Enrichment (Chr22 DE Genes)")
+
+```
+
+  The Gene Ontology (GO) enrichment analysis of differentially expressed genes—specifically the human orthologs of Drosophila melanogaster genes that are differentially expressed between the L1 and L2 larval stages—and located on human chromosome 22, revealed a significant enrichment in cellular components such as the cytoplasm, cytosol, and endosome. This suggests that the genes most affected during this developmental transition in the fly, and their conserved counterparts in humans, are functionally associated with intracellular structures and processes. The results imply potential involvement in protein synthesis, intracellular transport, and cellular signaling.
