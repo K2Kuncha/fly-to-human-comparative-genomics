@@ -2,7 +2,7 @@
 title: "Final Project"
 author: "Kuncha Shashidhar"
 date: "2025-05-11"
-output: github_document
+output: html_document
 ---
 
 ```{r, message=FALSE, warning=FALSE}
