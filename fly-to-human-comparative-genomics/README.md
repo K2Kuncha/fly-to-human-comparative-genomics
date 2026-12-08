@@ -12,3 +12,4 @@
 ## Run it
 Needs internet access to Ensembl. Knit `analysis.Rmd` in RStudio.
 
+This module also teaches how to generate .rmd files that cn be exported as .html or .pdf or many formats using R studio.
