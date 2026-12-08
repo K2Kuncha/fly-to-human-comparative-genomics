@@ -12,5 +12,4 @@
 ## Run it
 Needs internet access to Ensembl. Knit `analysis.Rmd` in RStudio.
 
-## Background
-Graduate bioinformatics final project (2025), revised with AI assistance (Claude).
+Using this module as a template, .rmd files can be created suing R. It can be exported as .html, .pdf, or and many other options available.
