@@ -22,7 +22,7 @@ library(phangorn)
 library(clusterProfiler)
 library(org.Hs.eg.db)
 
-setwd("/Users/kuncha/Documents/Bioinformatics_Spring_2025/Final_project")
+setwd("/Users/Username/Documents/file_Location")
 
 ### ──────────────────────
 ### Task I: RNA-Seq Analysis
